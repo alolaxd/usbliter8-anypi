@@ -2,7 +2,8 @@
 
 #include "bus.h"
 
-void usb_start(void);
+void usb_start(bus_t *b);
+void usb_stop(void);
 int  usb_bus_init(void);
 int  usb_bus_wait_for_device(void);
 int  usb_bus_reset_open_ep0(void);

@@ -1,6 +1,6 @@
 #pragma once
 
-#define DEBUG_ENABLED   (0)
+#define DEBUG_ENABLED 0
 
 #include <stdio.h>
 

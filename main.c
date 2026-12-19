@@ -1,203 +1,210 @@
-#include <pico/stdio.h>
-#include <pico/time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sched.h>
+#include <sys/mman.h>
 
-#include "hardware/clocks.h"
-#include "hardware/watchdog.h"
-#include "led.h"
-#include "pico/stdlib.h"
-#include "pico/bootrom.h"
-
+#include "platform.h"
+#include "dwc2.h"
 #include "bus.h"
-#include "exploit.h"
 #include "usb.h"
+#include "led.h"
+#include "exploit.h"
 #include "log.h"
 
-#if WITH_AUTO_MODE
+#define VERSION "1.0"
 
-#define WITH_AUTO_REBOOT            (0)
-#define FAILURE_REBOOT_DELAY_SEC    (3)
-#define SUCCESS_REBOOT_DELAY_SEC    (5)
+#define CONNECTION_FAIL_SLEEP_MS (500)
 
-#define CONNECTION_FAIL_SLEEP_MS    (500)
+static dwc2_t g_dwc2;
+static bus_t   g_bus;
+static volatile int g_running = 1;
 
-__attribute__((noreturn))
-void fatal_failure(void) {
-    led_set_state(LED_STATE_ERROR);
-
-#if WITH_AUTO_REBOOT
-    printf("\nfatal failure, rebooting in %d seconds\n", FAILURE_REBOOT_DELAY_SEC);
-
-    sleep_ms(FAILURE_REBOOT_DELAY_SEC * 1000);
-
-    watchdog_reboot(0, SRAM_END, 1);
-    while (1) {}
-
-#else
-    printf("\nfatal failure, spinning forever\n");
-
-    while (1) {
-        sleep_ms(100);
-    }
-#endif
+static void sighandler(int sig) {
+    (void)sig;
+    g_running = 0;
 }
 
-__attribute__((noreturn))
-void do_auto(void) {
-    while (true) {
-        int ret = exploit_run();
+static void elevate_priority(void) {
+    struct sched_param sp = { .sched_priority = sched_get_priority_max(SCHED_FIFO) };
+    if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
+        INFO("warning: could not set RT priority (exploit timing may be less reliable)");
 
-        /*
-         * This case means not even device descriptor
-         * could be queried
-         *
-         * On those boards with redundant resistor
-         * it could mean that device was not even
-         * connected yet
-         *
-         * So we sleep a bit, reset the bus and try again
-         *
-         * UPDATE: same behavior for already PWNED devices
-         */
-        if (ret == -2) {
-            sleep_ms(CONNECTION_FAIL_SLEEP_MS);
-            usb_bus_reset_open_ep0();
-            continue;
-        }
-
-        /* no-go failure, bailing */
-        if (ret != 0) {
-            fatal_failure();
-        }
-
-        /* it all went well then */
-        break;
-    }
-
-#if WITH_AUTO_REBOOT
-    printf("\nsuccess, rebooting in %d seconds\n", SUCCESS_REBOOT_DELAY_SEC);
-
-    sleep_ms(SUCCESS_REBOOT_DELAY_SEC * 1000);
-
-    watchdog_reboot(0, SRAM_END, 1);
-    while (1) {}
-#else
-    printf("\nsuccess, spinning forever\n");
-
-    while (1) {
-        sleep_ms(100);
-    }
-#endif
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0)
+        INFO("warning: mlockall failed");
 }
 
-#else
+static void usage(const char *argv0) {
+    printf("usage: %s [-s] [-h]\n", argv0);
+    printf("  -s   shell (interactive) mode\n");
+    printf("  -h   this help\n");
+}
 
 static void help(void) {
     printf("'e'\texploit\n");
     printf("'r'\tbus reset\n");
-    printf("'p'\treboot\n");
+    printf("'q'\tquit\n");
     printf("'h'\thelp\n");
 }
 
-void do_shell(void) {
-    char buf[2] = { 0 };
+static void do_shell(void) {
+    char buf[4] = {0};
 
-    printf("\nDEBUG build, starting command prompt\n");
-
-    printf("\n");
+    printf("\nDEBUG build, starting command prompt\n\n");
     help();
     printf("\n");
 
-    while (1) {
+    while (g_running) {
         printf("> ");
+        fflush(stdout);
 
-        char c = stdio_getchar();
+        if (!fgets(buf, sizeof(buf), stdin))
+            break;
 
-        printf("%c\n", c);
+        char c = buf[0];
 
         switch (c) {
-            case 'r': {
-                printf("Resetting the bus...\n");
-                usb_bus_reset_open_ep0();
-                break;
-            }
+        case 'r':
+            printf("resetting the bus...\n");
+            usb_bus_reset_open_ep0();
+            break;
 
-            case 'e': {
-                usb_bus_reset_open_ep0();
-                int ret = exploit_run();
+        case 'e':
+            usb_bus_reset_open_ep0();
+            if (exploit_run() == -2)
+                printf("failed to discover a device\n");
+            break;
 
-                if (ret == -2) {
-                    printf("failed to discover a device\n");
-                }
+        case 'q':
+            g_running = 0;
+            break;
 
-                break;
-            }
+        case 'h':
+            help();
+            break;
 
-            case 'p': {
-                printf("Rebooting the Pico...\n");
+        case '\n':
+            break;
 
-                sleep_ms(100);
-                watchdog_reboot(0, SRAM_END, 1);
-                while (1) {}
-            }
-
-            case 'h': {
-                help();
-                break;
-            }
-
-            default: {
-                printf("Unknown command '%s'\n", buf);
-                break;
-            }
+        default:
+            printf("unknown command '%c'\n", c);
+            break;
         }
     }
 }
 
-#endif
+static void do_auto(void) {
+    while (g_running) {
+        int ret = exploit_run();
 
-int main(void) {
-    // PIO USB needs sys_clk to be a multiple of 12 MHz
-#if PICO_RP2350
-    set_sys_clock_khz(156000, true);
-#elif PICO_RP2040
-    set_sys_clock_khz(120000, true);
-#else
-#error What is this MCU even?
-#endif
+        if (ret == -2) {
+            usleep(CONNECTION_FAIL_SLEEP_MS * 1000);
+            usb_bus_reset_open_ep0();
+            continue;
+        }
+
+        if (ret != 0) {
+            INFO("\nfatal failure");
+            break;
+        }
+
+        INFO("\nsuccess");
+        break;
+    }
+}
+
+int main(int argc, char **argv) {
+    int shell_mode = 0;
+
+    int opt;
+    while ((opt = getopt(argc, argv, "sh")) != -1) {
+        switch (opt) {
+        case 's':
+            shell_mode = 1;
+            break;
+        case 'h':
+            usage(argv[0]);
+            return 0;
+        default:
+            usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (geteuid() != 0) {
+        fprintf(stderr, "error: must run as root (need /dev/mem access)\n");
+        return 1;
+    }
+
+    signal(SIGINT, sighandler);
+    signal(SIGTERM, sighandler);
 
     led_init();
     led_set_state(LED_STATE_BOOTING);
 
-    stdio_init_all();
+    enum pi_model model = platform_detect();
+    if (model == PI_UNKNOWN) {
+        INFO("error: unrecognized board (not a supported Raspberry Pi)");
+        return 1;
+    }
 
-    // this delay being long enough, seems to have
-    // a HUGE impact on the exploit reliability
-    sleep_ms(2000);
+    if (model == PI_5) {
+        INFO("error: Pi 5 uses xHCI (not DWC2) — not yet supported");
+        return 1;
+    }
+
+    uint32_t base = platform_dwc2_base(model);
+    if (!base) {
+        INFO("error: no DWC2 base address for this platform");
+        return 1;
+    }
+
+    INFO("\n============ usbliter8-zerow v%s ============", VERSION);
+    INFO("running on %s", platform_name(model));
+
+    if (platform_has_hub(model)) {
+        INFO("WARNING: this board routes USB through an internal hub.");
+        INFO("         reliability may be significantly reduced.");
+        INFO("         Pi Zero W or Pi 4 USB-C is recommended.\n");
+    }
+
+    INFO("taking over DWC2 controller...");
+    (void)system("echo '' > /sys/bus/platform/drivers/dwc_otg/unbind 2>/dev/null");
+    (void)system("echo '' > /sys/bus/platform/drivers/dwc2/unbind 2>/dev/null");
+    (void)system("modprobe -r dwc2 2>/dev/null");
+    (void)system("modprobe -r dwc_otg 2>/dev/null");
+
+    if (dwc2_init(&g_dwc2, base) != 0) {
+        INFO("error: DWC2 init failed");
+        return 1;
+    }
+
+    dwc2_port_power(&g_dwc2, true);
+
+    bus_init(&g_bus, &g_dwc2);
+
+    elevate_priority();
+
+    usleep(2000 * 1000);
 
     led_set_state(LED_STATE_IDLE);
 
-    printf("\n============ %s v%s ============\n", PICO_PROGRAM_NAME, PICO_PROGRAM_VERSION_STRING);
-    printf("built for %s, PIO USB @ GP%d/%d (D+/D-)\n\n", BOARD_NAME, PIO_USB_DP_PIN_DEFAULT, PIO_USB_DP_PIN_DEFAULT + 1);
+    INFO("built for %s, DWC2 @ 0x%08X\n", platform_name(model), base);
 
-#if PICO_RP2040
-    printf("==========================================================\n");
-    printf("WARNING: RP2040 reliability is not the best in many cases,\n");
-    printf("you shall better switch to RP2350\n");
-    printf("==========================================================\n");
-    printf("\n");
-#endif
-
-    usb_start();
+    usb_start(&g_bus);
     usb_bus_init();
     usb_bus_wait_for_device();
     usb_bus_reset_open_ep0();
 
-#if WITH_AUTO_MODE
-    do_auto();
-#else
-    do_shell();
-#endif
+    if (shell_mode)
+        do_shell();
+    else
+        do_auto();
+
+    usb_stop();
+    dwc2_deinit(&g_dwc2);
+
+    return 0;
 }

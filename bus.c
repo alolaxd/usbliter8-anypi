@@ -1,68 +1,31 @@
 #include "bus.h"
+#include "log.h"
 
-#include <pico/time.h>
-#include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
-#include "hardware/sync.h"
-#include "pico/stdlib.h"
-
-#include "pio_usb.h"
-#include "pio_usb_ll.h"
-#include "usb_definitions.h"
-
-void bus_init(bus_t *b, bool skip_alarm_pool) {
-    pio_usb_configuration_t cfg = PIO_USB_DEFAULT_CONFIG;
-    cfg.skip_alarm_pool = skip_alarm_pool;
-    b->dev  = pio_usb_host_init(&cfg);
-    b->root = PIO_USB_ROOT_PORT(0);
-    b->pp   = PIO_USB_PIO_PORT(0);
+void bus_init(bus_t *b, dwc2_t *d) {
+    b->dwc2 = d;
     b->maxpacket0 = 8;
+    d->maxpacket0 = 8;
 }
 
 bool bus_wait_for_connect(bus_t *b) {
-    while (!b->root->connected) {
-        sleep_ms(10);
-        tight_loop_contents();
-    }
-
+    dwc2_wait_connect(b->dwc2);
     return true;
 }
 
 void bus_close_all(bus_t *b) {
-    pio_usb_host_close_device(0, b->dev->address);
+    (void)b;
 }
 
 void bus_reset(bus_t *b, uint32_t hold_ms) {
-    pio_usb_host_port_reset_start(0);
-    sleep_ms(hold_ms);
-
-    pio_usb_host_port_reset_end(0);
-    sleep_ms(50);  // recovery + slack
-
-    b->dev->connected    = true;
-    b->dev->is_fullspeed = b->root->is_fullspeed;
-    b->dev->is_root      = true;
-    b->dev->root         = b->root;
-    b->dev->address      = 0;
+    dwc2_port_reset(b->dwc2, hold_ms);
 }
 
 bool bus_open_ep0(bus_t *b, uint8_t maxpacket) {
-    endpoint_descriptor_t ep0 = {
-        .length   = 7,
-        .type     = DESC_TYPE_ENDPOINT,
-        .epaddr   = 0x00,
-        .attr     = EP_ATTR_CONTROL,
-        .max_size = {maxpacket, 0},
-        .interval = 0,
-    };
-
-    if (!pio_usb_host_endpoint_open(0, b->dev->address, (const uint8_t *)&ep0, false)) {
-        return false;
-    }
-
     b->maxpacket0 = maxpacket;
-
+    b->dwc2->maxpacket0 = maxpacket;
     return true;
 }
 
@@ -72,27 +35,16 @@ void bus_reset_ep0_reopen(bus_t *b) {
     bus_open_ep0(b, 64);
 }
 
-int bus_control_xfer(bus_t *b, const uint8_t setup[8], uint8_t *data, uint16_t data_len, bool data_in, uint32_t timeout_ms) {
-    bool has_data = (data != NULL) && (data_len > 0);
+int bus_control_xfer(bus_t *b, const uint8_t setup[8],
+                     uint8_t *data, uint16_t data_len, bool data_in,
+                     uint32_t timeout_ms) {
+    return dwc2_control_xfer(b->dwc2, setup, data, data_len, data_in, timeout_ms);
+}
 
-    b->dev->control_pipe.stage          = STAGE_SETUP;
-    b->dev->control_pipe.operation      = data_in ? CONTROL_IN : CONTROL_OUT;
-    b->dev->control_pipe.rx_buffer      = data_in ? data : NULL;
-    b->dev->control_pipe.request_length = data_in ? data_len : 0;
-    b->dev->control_pipe.out_data_packet.tx_address = (!data_in && has_data) ? data : NULL;
-    b->dev->control_pipe.out_data_packet.tx_length  = (!data_in && has_data) ? data_len : 0;
+int bus_setup_pkt(bus_t *b, const void *data, uint16_t len) {
+    return dwc2_setup_xfer(b->dwc2, data, len);
+}
 
-    if (!pio_usb_host_send_setup(0, b->dev->address, setup)) {
-        return -1;
-    }
-
-    absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
-    while (b->dev->control_pipe.operation != CONTROL_COMPLETE && b->dev->control_pipe.operation != CONTROL_ERROR) {
-        if (time_reached(deadline)) {
-            return -2;
-        }
-        tight_loop_contents();
-    }
-
-    return (b->dev->control_pipe.operation == CONTROL_COMPLETE) ? 0 : -1;
+int bus_out_pkt(bus_t *b, const void *data, uint16_t len, int pid) {
+    return dwc2_data_out(b->dwc2, data, len, pid);
 }
